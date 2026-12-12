@@ -1,6 +1,7 @@
 import json
 import re
 import os
+import sys
 import time
 import requests
 from datetime import datetime
@@ -17,6 +18,7 @@ if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY 환경변수가 설정되지 않았습니다. GitHub Secrets를 확인해 주세요.")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -166,6 +168,42 @@ def fetch_campuspick_contests():
 # ---------------------------------------------------------
 # 3. Gemini AI 분석 및 포트폴리오 가치 순 정렬
 # ---------------------------------------------------------
+def _extract_json_array(text):
+    """Gemini 응답에서 JSON 배열만 뽑아낸다.
+
+    코드펜스, 앞뒤 설명 문장, 트레일링 콤마, 마지막 항목이 잘린 응답까지 견딘다.
+    (2026-12-07, 12-09 실패 로그: json.decoder.JSONDecodeError 'Expecting property name...')
+    """
+    if not text or not text.strip():
+        raise ValueError("Gemini 응답이 비어 있습니다.")
+
+    cleaned = re.sub(r'```(?:json)?', '', text).strip()
+    start = cleaned.find('[')
+    end = cleaned.rfind(']')
+    if start == -1:
+        raise ValueError("응답에서 JSON 배열 시작('[')을 찾지 못했습니다.")
+
+    candidate = cleaned[start:end + 1] if end > start else cleaned[start:]
+    for attempt_text in (candidate, re.sub(r',\s*([\]}])', r'\1', candidate)):
+        try:
+            data = json.loads(attempt_text)
+            if isinstance(data, list):
+                return data
+        except json.JSONDecodeError:
+            pass
+
+    # 잘린 응답 복구: 마지막으로 완결된 객체까지만 살린다.
+    fixed = re.sub(r',\s*([\]}])', r'\1', candidate)
+    last_brace = fixed.rfind('}')
+    if last_brace != -1:
+        data = json.loads(fixed[:last_brace + 1] + ']')
+        if isinstance(data, list) and data:
+            print(f"  ⚠️ JSON이 잘려 있어 완결된 {len(data)}건만 사용합니다.")
+            return data
+
+    raise ValueError("JSON을 해석하지 못했습니다.")
+
+
 def parse_contest_data(raw_data_list):
     raw_data_json = json.dumps(raw_data_list, ensure_ascii=False)
     prompt = f"""
@@ -196,32 +234,37 @@ def parse_contest_data(raw_data_list):
     print(f"\n🤖 Gemini AI가 수집된 총 {len(raw_data_list)}개의 공모전 데이터를 분석 중...")
 
     max_retries = 3
-    response = None
-    for attempt in range(max_retries):
+    for attempt in range(1, max_retries + 1):
         try:
             response = client.models.generate_content(
-                model='gemini-2.5-flash',
+                model=MODEL_NAME,
                 contents=prompt,
-                config=types.GenerateContentConfig(temperature=0.1),
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                    max_output_tokens=8192,
+                ),
             )
-            break
+            parsed_data = _extract_json_array(response.text)
+            if parsed_data:
+                break
+            raise ValueError("분석 결과가 비어 있습니다.")
         except Exception as e:
-            if attempt < max_retries - 1:
-                wait_seconds = 5 * (attempt + 1)
-                print(f"  ⚠️ API 오류 발생. {wait_seconds}초 후 재시도합니다... ({attempt + 1}/{max_retries})")
-                time.sleep(wait_seconds)
-            else:
-                raise e
-
-    clean_text = re.sub(r'```json\s*|\s*```', '', response.text).strip()
-    parsed_data = json.loads(clean_text)
+            print(f"  ⚠️ 시도 {attempt}/{max_retries} 실패: {str(e)[:200]}")
+            if attempt == max_retries:
+                raise
+            wait_seconds = 10 * (2 ** (attempt - 1))
+            print(f"  ⏳ {wait_seconds}초 후 재시도합니다...")
+            time.sleep(wait_seconds)
 
     # 파이썬 레벨에서 확실하게 포트폴리오 가치 점수 내림차순 정렬
-    sorted_data = sorted(
-        parsed_data, 
-        key=lambda x: int(x.get("portfolio_value_score", 3)), 
-        reverse=True
-    )
+    def _score(item):
+        try:
+            return int(str(item.get("portfolio_value_score", 3)).strip())
+        except (TypeError, ValueError):
+            return 3
+
+    sorted_data = sorted(parsed_data, key=_score, reverse=True)
     return sorted_data
 
 # ---------------------------------------------------------
@@ -355,13 +398,28 @@ def generate_html_dashboard(contests_data):
 # 메인 실행 흐름
 # ---------------------------------------------------------
 if __name__ == "__main__":
+    sources = [
+        ("위비티", fetch_wevity_contests),
+        ("요즘것들", fetch_allforyoung_contests),
+        ("캠퍼스픽", fetch_campuspick_contests),
+    ]
+
     raw_list = []
-    raw_list.extend(fetch_wevity_contests())
-    raw_list.extend(fetch_allforyoung_contests())
-    raw_list.extend(fetch_campuspick_contests())
-    
-    if raw_list:
+    for source_name, fetcher in sources:
+        items = fetcher()
+        if not items:
+            print(f"::warning::{source_name}에서 0건 수집 - 사이트 구조/API 변경 여부 확인 필요")
+        raw_list.extend(items)
+
+    if not raw_list:
+        print("::warning::수집된 공모전 데이터가 없어 index.html을 그대로 둡니다.")
+        sys.exit(0)
+
+    try:
         analyzed_data = parse_contest_data(raw_list)
-        generate_html_dashboard(analyzed_data)
-    else:
-        print("⚠️ 수집된 공모전 데이터가 없습니다.")
+    except Exception as e:
+        # 분석이 실패해도 기존 대시보드는 그대로 두고 조용히 종료한다.
+        print(f"::warning::Gemini 분석 실패로 index.html을 갱신하지 않았습니다: {str(e)[:200]}")
+        sys.exit(0)
+
+    generate_html_dashboard(analyzed_data)
